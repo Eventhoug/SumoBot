@@ -54,6 +54,13 @@ volatile bool ekkoKlar = false;
 
 long afstandCm = -1;                 // Seneste måling, -1 = intet ekko
 unsigned long sidsteMaaling = 0;
+
+// Støj fra DC-motorerne kan give enkelte falske målinger. Derfor skal 3 målinger i træk (ca. 180 ms)
+// være enige, før vi skifter mellem "modstander" og "ingen modstander".
+const byte STABIL_ANTAL = 3;
+bool modstanderSet = false;
+byte taetTaeller = 0;
+byte vaekTaeller = 0;
 unsigned long sidstePrint = 0;
 
 ISR(PCINT0_vect) {
@@ -86,7 +93,18 @@ void ultralydOpdater(unsigned long nu) {
     // Under 116 µs (2 cm) kan sensoren ikke måle, så det er støj (fx hvis ECHO ikke er forbundet)
     afstandCm = (klar && tid >= 116UL && tid < 25000UL) ? (long)(tid / 58) : -1;
 
-    digitalWrite(LED_PIN, (afstandCm >= 0 && afstandCm <= MODSTANDER_CM) ? HIGH : LOW);
+    // Her tælles hvor mange målinger i træk der er tæt / væk
+    if (afstandCm >= 0 && afstandCm <= MODSTANDER_CM) {
+      vaekTaeller = 0;
+      if (taetTaeller < STABIL_ANTAL) taetTaeller++;
+      if (taetTaeller >= STABIL_ANTAL) modstanderSet = true;
+    } else {
+      taetTaeller = 0;
+      if (vaekTaeller < STABIL_ANTAL) vaekTaeller++;
+      if (vaekTaeller >= STABIL_ANTAL) modstanderSet = false;
+    }
+
+    digitalWrite(LED_PIN, modstanderSet ? HIGH : LOW);
 
     // Her sendes en ny 10 µs puls på TRIG (så kort, at det ikke forstyrrer de andre)
     digitalWrite(TRIG_PIN, LOW);
@@ -163,7 +181,7 @@ void stepperSetup() {
 
 void stepperOpdater(unsigned long nu, unsigned long nuUs) {
   // Her tjekkes om ultralyden ser en modstander
-  bool modstander = (afstandCm >= 0 && afstandCm <= MODSTANDER_CM);
+  bool modstander = modstanderSet;   // Filtreret, så enkelte støj-målinger ikke får armen til at hoppe
   if (modstander != alarm) {
     alarm = modstander;
     if (alarm) {
@@ -506,9 +524,20 @@ void linjeSetup() {
   Serial.println(F("[Linje] Linjesensor startet"));
 }
 
+// Støj fra DC-motorerne kan få sensoren til at flimre. Derfor skal den vise det samme i 20 ms,
+// før vi tror på den. Ellers bliver der skrevet hundredvis af linjer, og så hakker stepmotoren.
+const unsigned long KANT_STABIL_MS = 20;
+bool kantRaa = false;
+unsigned long kantSkiftTid = 0;
+
 void linjeOpdater() {
+  unsigned long nu = millis();
   bool sort = (digitalRead(KANT_PIN) == KANT_AKTIV);
-  if (sort != kantSet) {   // Skriv kun, når den skifter
+  if (sort != kantRaa) {   // Sensoren har lige skiftet: start forfra med at vente
+    kantRaa = sort;
+    kantSkiftTid = nu;
+  }
+  if (sort != kantSet && nu - kantSkiftTid >= KANT_STABIL_MS) {   // Stabil i 20 ms: så tror vi på den
     kantSet = sort;
     Serial.println(sort ? F("[Linje] SORT KANT! (her skal robotten bakke)") : F("[Linje] Hvid arena"));
   }
