@@ -3,7 +3,7 @@
 #include "sang.h"   // Laves med: node tools/midi2melodi.js <fil.mid> <spor>
 
 // Samler alle testprogrammer, så de kører SAMTIDIG:
-// ultralyd, stepmotor, 2 DC-motorer, servo og lyd (melodi + MIDI-sang skiftes på samme buzzer).
+// ultralyd, linjesensor, fyrtårn (stepmotor + LED), 2 DC-motorer, servo og lyd (melodi + MIDI-sang skiftes på samme buzzer).
 //
 // Tricket: ingen delay() noget sted. Hver del har sin egen "opdater"-funktion, som loop()
 // kalder hele tiden. Funktionen kigger på millis()/micros() og gør kun noget, når det er tid.
@@ -18,11 +18,12 @@ const int TRIG_PIN = 7;
 const int ECHO_PIN = 8;            // Skal være pin 8, fordi interruptet herunder lytter på den
 const int LED_PIN = LED_BUILTIN;   // LED på pin 13 lyser, når noget er tæt på
 
-// Stepmotor (28BYJ-48 via ULN2003)
+// stepmotor 
 const int S_IN1 = A0;
 const int S_IN2 = A1;
 const int S_IN3 = A2;
 const int S_IN4 = A3;
+const int FYR_LED = A4;   // LED
 
 // DC-motorer (L298N)
 const int ENA = 5;   // Fart venstre (PWM)
@@ -35,6 +36,10 @@ const int IN4 = 10;
 // Servo og lyd
 const int SERVO_PIN = 11;
 const int LYD_PIN = 12;
+
+// Linjesensor (TCRT5000-modul, fx HW-006) ser arenaens sorte kant
+const int KANT_PIN = 2;
+const int KANT_AKTIV = HIGH;   // DO er HIGH over sort. Er jeres modul omvendt, så skriv LOW her
 
 // ===================== Ultralyd =====================
 // pulseIn() venter op til 25 ms, og så ville stepmotoren hakke. I stedet måles ekkoet med et
@@ -103,11 +108,19 @@ void ultralydOpdater(unsigned long nu) {
   }
 }
 
-// ===================== Stepmotor =====================
-// Stepper-biblioteket blokerer i step(), så her tages ét trin ad gangen.
+// ===================== Fyrtårn (stepmotor + LED) =====================
+// Stepmotoren svinger en arm med LED'en frem og tilbage (90° til hver side) som et fyrtårn.
+// LED'en lyser kun, når armen peger fremad (ca. 20° til hver side af midten), så det ligner
+// et blink, hver gang "lyset" fejer forbi.
+// Ser ultralyden en modstander tættere end MODSTANDER_CM, drejer armen lige frem og bliver der,
+// og LED'en blinker hurtigt (alarm). Når modstanderen er væk, fejer armen igen.
+// VIGTIGT: armen skal pege lige frem, når robotten tændes. Det er nulpunktet.
 const int TRIN_PR_OMGANG = 2048;
-const int STEP_RPM = 10;
-const unsigned long STEP_INTERVAL_US = 60000000UL / ((unsigned long)TRIN_PR_OMGANG * STEP_RPM);  // ≈ 2930 µs
+const int SVING_TRIN = TRIN_PR_OMGANG / 4;         // 512 trin = 90° til hver side
+const int BLINK_ZONE_TRIN = TRIN_PR_OMGANG / 18;   // 113 trin = ca. 20° til hver side af midten
+const int STEP_RPM = 12;                            // 28BYJ-48 kan ca. 15 omgange/min, 12 er sikkert
+const unsigned long STEP_INTERVAL_US = 60000000UL / ((unsigned long)TRIN_PR_OMGANG * STEP_RPM);  // ≈ 2441 µs
+const unsigned long ALARM_BLINK_MS = 100;           // LED skifter hvert 100 ms ved alarm
 
 // Her er spolerækkefølgen (to spoler tændt ad gangen) - den samme som Stepper-biblioteket brugte
 const byte SPOLER[4][4] = {
@@ -117,28 +130,12 @@ const byte SPOLER[4][4] = {
   {HIGH, LOW,  LOW,  HIGH},
 };
 
-struct StepBevaegelse {
-  int trin;                // + med uret, - mod uret
-  unsigned int pauseMs;    // Pause bagefter
-  bool sluk;               // Sluk spolerne i pausen
-  const char *tekst;
-};
-
-const StepBevaegelse STEP_PROGRAM[] = {
-  { TRIN_PR_OMGANG,     1000, true,  "En omgang med uret" },
-  {-TRIN_PR_OMGANG,     1000, true,  "En omgang mod uret" },
-  { TRIN_PR_OMGANG / 4,  500, false, "Kvart omgang frem (1/4)" },
-  { TRIN_PR_OMGANG / 4,  500, false, "Kvart omgang frem (2/4)" },
-  { TRIN_PR_OMGANG / 4,  500, false, "Kvart omgang frem (3/4)" },
-  { TRIN_PR_OMGANG / 4, 2500, true,  "Kvart omgang frem (4/4)" },
-};
-const int STEP_ANTAL = sizeof(STEP_PROGRAM) / sizeof(STEP_PROGRAM[0]);
-
-int stepNr = -1;               // Hvilken bevægelse vi er i gang med (-1 = ikke startet)
-int stepTilbage = 0;           // Trin tilbage i bevægelsen
-int stepFase = 0;              // Hvor i SPOLER-tabellen vi er
+int armPos = 0;               // Hvor armen er nu, i trin (0 = lige frem, + = højre, - = venstre)
+int armMaal = SVING_TRIN;     // Hvor armen er på vej hen
+int stepFase = 0;             // Hvor i SPOLER-tabellen vi er
 unsigned long stepSidsteUs = 0;
-unsigned long stepPauseSlut = 0;
+bool alarm = false;           // true = modstander set, armen peger frem
+bool spolerTaendt = false;
 
 void skrivSpoler(byte a, byte b, byte c, byte d) {
   digitalWrite(S_IN1, a);
@@ -147,11 +144,11 @@ void skrivSpoler(byte a, byte b, byte c, byte d) {
   digitalWrite(S_IN4, d);
 }
 
-void startStepBevaegelse(int nr) {
-  stepNr = nr;
-  stepTilbage = abs(STEP_PROGRAM[nr].trin);
-  Serial.print(F("[Stepper] "));
-  Serial.println(STEP_PROGRAM[nr].tekst);
+void tagTrin(int retning) {
+  stepFase = (retning > 0) ? (stepFase + 1) % 4 : (stepFase + 3) % 4;
+  skrivSpoler(SPOLER[stepFase][0], SPOLER[stepFase][1], SPOLER[stepFase][2], SPOLER[stepFase][3]);
+  armPos += retning;
+  spolerTaendt = true;
 }
 
 void stepperSetup() {
@@ -159,31 +156,56 @@ void stepperSetup() {
   pinMode(S_IN2, OUTPUT);
   pinMode(S_IN3, OUTPUT);
   pinMode(S_IN4, OUTPUT);
+  pinMode(FYR_LED, OUTPUT);
   skrivSpoler(LOW, LOW, LOW, LOW);
-  startStepBevaegelse(0);
+  Serial.println(F("[Fyrtaarn] Starter (armen skal pege lige frem ved start)"));
 }
 
 void stepperOpdater(unsigned long nu, unsigned long nuUs) {
-  if (stepTilbage > 0) {
-    if (nuUs - stepSidsteUs >= STEP_INTERVAL_US) {
-      stepSidsteUs = nuUs;
-      stepFase = (STEP_PROGRAM[stepNr].trin > 0) ? (stepFase + 1) % 4 : (stepFase + 3) % 4;
-      skrivSpoler(SPOLER[stepFase][0], SPOLER[stepFase][1], SPOLER[stepFase][2], SPOLER[stepFase][3]);
-      stepTilbage--;
-
-      if (stepTilbage == 0) {   // Bevægelsen er færdig, så starter pausen
-        if (STEP_PROGRAM[stepNr].sluk) {
-          skrivSpoler(LOW, LOW, LOW, LOW);   // Så bliver motor og driver ikke varme
-        }
-        stepPauseSlut = nu + STEP_PROGRAM[stepNr].pauseMs;
-      }
+  // Her tjekkes om ultralyden ser en modstander
+  bool modstander = (afstandCm >= 0 && afstandCm <= MODSTANDER_CM);
+  if (modstander != alarm) {
+    alarm = modstander;
+    if (alarm) {
+      Serial.println(F("[Fyrtaarn] Modstander! Armen peger frem"));
+    } else {
+      Serial.println(F("[Fyrtaarn] Fejer igen"));
+      armMaal = (armPos >= 0) ? SVING_TRIN : -SVING_TRIN;   // Fortsæt svinget til den side, armen er på
     }
-  } else if ((long)(nu - stepPauseSlut) >= 0) {
-    startStepBevaegelse((stepNr + 1) % STEP_ANTAL);
+  }
+  if (alarm) {
+    armMaal = 0;
+  }
+
+  // Her flyttes armen ét trin, når det er tid
+  if (nuUs - stepSidsteUs >= STEP_INTERVAL_US) {
+    stepSidsteUs = nuUs;
+    if (armPos != armMaal) {
+      tagTrin(armMaal > armPos ? 1 : -1);
+    } else if (!alarm) {
+      armMaal = -armMaal;   // Yderpunkt nået, så vender armen
+    } else if (spolerTaendt) {
+      skrivSpoler(LOW, LOW, LOW, LOW);   // Armen står stille og peger frem: sluk spolerne, så de ikke bliver varme
+      spolerTaendt = false;
+    }
+  }
+
+  // Her styres LED'en
+  if (alarm) {
+    digitalWrite(FYR_LED, ((nu / ALARM_BLINK_MS) % 2) ? HIGH : LOW);
+  } else {
+    digitalWrite(FYR_LED, (abs(armPos) <= BLINK_ZONE_TRIN) ? HIGH : LOW);
   }
 }
 
 // ===================== DC-motorer =====================
+// Her vælges om motorerne kører frem -> bak -> stop i ring (true), eller kører testprogrammet herunder (false)
+const bool DC_INTERVAL = true;
+const int DC_INTERVAL_FART = 255;               // Fart i intervallerne (0-255). 255 = fuld spænding til motorerne
+const unsigned long DC_INTERVAL_MS = 2000;      // Hvor længe hvert trin (frem, bak, stop) varer
+
+int dcIntervalTrin = 0;   // 0 = frem, 1 = bak, 2 = stop
+
 struct DcTrin {
   const char *tekst;
   int v, h;          // Fart -255..255
@@ -225,11 +247,49 @@ void dcSetup() {
   pinMode(IN3, OUTPUT);
   pinMode(IN4, OUTPUT);
   dcStop();
+
+  if (DC_INTERVAL) {
+    dcIntervalTrin = 0;
+    dcNaeste = millis();   // Første trin (frem) starter med det samme
+    return;
+  }
+
   Serial.println(F("[DC] Motortest starter om 3 sekunder - loft robotten op!"));
   dcNaeste = millis() + 3000;
 }
 
+// Her skiftes mellem frem, bak og stop hvert 2. sekund
+void dcIntervalOpdater(unsigned long nu) {
+  if ((long)(nu - dcNaeste) < 0) {
+    return;   // Ikke tid endnu
+  }
+
+  switch (dcIntervalTrin) {
+    case 0:
+      Serial.println(F("[DC] Frem"));
+      venstre(DC_INTERVAL_FART);
+      hoejre(DC_INTERVAL_FART);
+      break;
+    case 1:
+      Serial.println(F("[DC] Bak"));
+      venstre(-DC_INTERVAL_FART);
+      hoejre(-DC_INTERVAL_FART);
+      break;
+    case 2:
+      Serial.println(F("[DC] Stop"));
+      dcStop();
+      break;
+  }
+
+  dcIntervalTrin = (dcIntervalTrin + 1) % 3;
+  dcNaeste = nu + DC_INTERVAL_MS;
+}
+
 void dcOpdater(unsigned long nu) {
+  if (DC_INTERVAL) {
+    dcIntervalOpdater(nu);
+    return;
+  }
   if ((long)(nu - dcNaeste) < 0) {
     return;   // Ikke tid endnu
   }
@@ -436,11 +496,30 @@ void lydOpdater(unsigned long nu) {
   }
 }
 
+// ===================== Linjesensor =====================
+// Her læses den digitale udgang (DO). Lysdioden på modulet viser det samme, og potmeteret
+// på modulet justeres, så den skifter mellem hvid arena og sort kant.
+bool kantSet = false;
+
+void linjeSetup() {
+  pinMode(KANT_PIN, INPUT);
+  Serial.println(F("[Linje] Linjesensor startet"));
+}
+
+void linjeOpdater() {
+  bool sort = (digitalRead(KANT_PIN) == KANT_AKTIV);
+  if (sort != kantSet) {   // Skriv kun, når den skifter
+    kantSet = sort;
+    Serial.println(sort ? F("[Linje] SORT KANT! (her skal robotten bakke)") : F("[Linje] Hvid arena"));
+  }
+}
+
 // ===================== Hovedprogram =====================
 void setup() {
   Serial.begin(115200);   // Hurtigere end 9600, så Serial.print ikke bremser de andre dele
   Serial.println(F("Alle tests koerer samtidig"));
   ultralydSetup();
+  linjeSetup();
   stepperSetup();
   dcSetup();
   servoSetup();
@@ -452,6 +531,7 @@ void loop() {
   unsigned long nuUs = micros();
 
   ultralydOpdater(nu);
+  linjeOpdater();
   stepperOpdater(nu, nuUs);
   dcOpdater(nu);
   servoOpdater(nu);
